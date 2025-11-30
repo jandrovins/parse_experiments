@@ -41,6 +41,17 @@ class BenchmarkSpec:
                 return key
         return None
 
+
+@dataclass(frozen=True)
+class PlotMetric:
+    """Describes which column/labels to use when plotting."""
+
+    column: str
+    label: str
+    title_label: str
+    filename_token: str
+    std_dev_pct_column: str
+
     def pick_line_x_key(self, available_columns: Iterable[str]) -> Optional[str]:
         for key in self.line_x_keys:
             if key in available_columns:
@@ -152,7 +163,7 @@ def parse_directory_name_hpccg(dirname: str) -> Optional[Dict[str, str]]:
     return None
 
 
-def parse_directory(dirpath: str, parse_outfile: Callable[[str], Tuple[Optional[float], Optional[float]]]) -> Tuple[Optional[float], Optional[float], Optional[float], int]:
+def parse_directory(dirpath: str, parse_outfile: Callable[[str], Tuple[Optional[float], Optional[float]]]) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float], int]:
     """Collect averages for every .out* file in a directory."""
 
     out_files = glob.glob(os.path.join(dirpath, '*.out*'))
@@ -177,12 +188,18 @@ def parse_directory(dirpath: str, parse_outfile: Callable[[str], Tuple[Optional[
     num_reps = len(times)
 
     if len(perfs) > 1:
-        variance = sum((perf - avg_perf) ** 2 for perf in perfs) / (len(perfs) - 1)
-        std_dev_pct = ((variance ** 0.5) / avg_perf) * 100 if avg_perf else 0.0
+        perf_variance = sum((perf - avg_perf) ** 2 for perf in perfs) / (len(perfs) - 1)
+        std_dev_perf_pct = ((perf_variance ** 0.5) / avg_perf) * 100 if avg_perf else 0.0
     else:
-        std_dev_pct = 0.0
+        std_dev_perf_pct = 0.0
 
-    return (avg_time, avg_perf, std_dev_pct, num_reps)
+    if len(times) > 1:
+        time_variance = sum((value - avg_time) ** 2 for value in times) / (len(times) - 1)
+        std_dev_time_pct = ((time_variance ** 0.5) / avg_time) * 100 if avg_time else 0.0
+    else:
+        std_dev_time_pct = 0.0
+
+    return (avg_time, avg_perf, std_dev_perf_pct, std_dev_time_pct, num_reps)
 
 
 def parse_directory_all_data(dirpath: str, parse_outfile: Callable[[str], Tuple[Optional[float], Optional[float]]]) -> List[Tuple[str, float, float]]:
@@ -293,13 +310,25 @@ def ensure_numeric_columns(df: pd.DataFrame, spec: BenchmarkSpec) -> pd.DataFram
     for column, caster in spec.numeric_casts.items():
         if column in casted.columns:
             casted[column] = casted[column].astype(caster)
-    for numeric in ('avg_time', 'avg_perf', 'std_dev_pct'):
+    for numeric in ('avg_time', 'avg_perf', 'std_dev_pct', 'std_dev_time_pct'):
         if numeric in casted.columns:
             casted[numeric] = casted[numeric].astype(float)
     return casted
 
 
-def generate_line_plots(df: pd.DataFrame, spec: BenchmarkSpec, output_dir: str, prefix_name: str, machine: Optional[str], title_prefix: Optional[str] = None) -> None:
+def generate_line_plots(
+    df: pd.DataFrame,
+    spec: BenchmarkSpec,
+    metric: PlotMetric,
+    output_dir: str,
+    prefix_name: str,
+    machine: Optional[str],
+    title_prefix: Optional[str] = None,
+) -> None:
+    if metric.column not in df.columns:
+        print(f"Warning: Column {metric.column} missing for plotting. Skipping line plots.", file=sys.stderr)
+        return
+
     combination_color_map, marker_map = build_style_maps(df)
     title_parts = []
     if title_prefix:
@@ -335,7 +364,7 @@ def generate_line_plots(df: pd.DataFrame, spec: BenchmarkSpec, output_dir: str, 
                 marker = marker_map[combination]
                 color = combination_color_map[combination]
                 x_values = series[x_key]
-                y_values = series['avg_perf']
+                y_values = series[metric.column]
                 if marker in UNFILLED_MARKERS:
                     ax.plot(
                         x_values,
@@ -362,13 +391,13 @@ def generate_line_plots(df: pd.DataFrame, spec: BenchmarkSpec, output_dir: str, 
                     )
 
             ax.set_xlabel(f'{x_key}', fontsize=12)
-            ax.set_ylabel('Performance (GFlops)', fontsize=12)
-            ax.set_title(f'Performance for {size_key}={size_value} ({title_suffix})', fontsize=14, fontweight='bold')
+            ax.set_ylabel(metric.label, fontsize=12)
+            ax.set_title(f'{metric.title_label} for {size_key}={size_value} ({title_suffix})', fontsize=14, fontweight='bold')
             ax.grid(True, alpha=0.3, linestyle='--')
             ax.set_xticks(sorted(subset[x_key].unique()))
             ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=8)
             plt.tight_layout()
-            filename = os.path.join(output_dir, f'performance_{size_key}{size_value}{ppn_suffix}.png')
+            filename = os.path.join(output_dir, f'{metric.filename_token}_{size_key}{size_value}{ppn_suffix}.png')
             plt.savefig(filename, dpi=150, bbox_inches='tight')
             plt.close(fig)
             print(f"Generated plot: {filename}", file=sys.stderr)
@@ -389,7 +418,7 @@ def generate_line_plots(df: pd.DataFrame, spec: BenchmarkSpec, output_dir: str, 
             if marker in UNFILLED_MARKERS:
                 ax.plot(
                     series[x_key],
-                    series['avg_perf'],
+                    series[metric.column],
                     marker=marker,
                     color=color,
                     markersize=8,
@@ -412,19 +441,31 @@ def generate_line_plots(df: pd.DataFrame, spec: BenchmarkSpec, output_dir: str, 
                 )
 
         ax.set_xlabel(x_key, fontsize=12)
-        ax.set_ylabel('Performance (GFlops)', fontsize=12)
-        ax.set_title(f'Performance vs {x_key} ({title_suffix})', fontsize=14, fontweight='bold')
+        ax.set_ylabel(metric.label, fontsize=12)
+        ax.set_title(f'{metric.title_label} vs {x_key} ({title_suffix})', fontsize=14, fontweight='bold')
         ax.grid(True, alpha=0.3, linestyle='--')
         ax.set_xticks(sorted(df[x_key].unique()))
         ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=8)
         plt.tight_layout()
-        filename = os.path.join(output_dir, f'performance_vs_{x_key}{ppn_suffix}.png')
+        filename = os.path.join(output_dir, f'{metric.filename_token}_vs_{x_key}{ppn_suffix}.png')
         plt.savefig(filename, dpi=150, bbox_inches='tight')
         plt.close(fig)
         print(f"Generated plot: {filename}", file=sys.stderr)
 
 
-def generate_bar_plots(df: pd.DataFrame, spec: BenchmarkSpec, output_dir: str, prefix_name: str, machine: Optional[str], title_prefix: Optional[str] = None) -> None:
+def generate_bar_plots(
+    df: pd.DataFrame,
+    spec: BenchmarkSpec,
+    metric: PlotMetric,
+    output_dir: str,
+    prefix_name: str,
+    machine: Optional[str],
+    title_prefix: Optional[str] = None,
+) -> None:
+    if metric.column not in df.columns:
+        print(f"Warning: Column {metric.column} missing for bar plots. Skipping.", file=sys.stderr)
+        return
+
     combination_color_map, _ = build_style_maps(df)
     title_parts = []
     if title_prefix:
@@ -453,11 +494,16 @@ def generate_bar_plots(df: pd.DataFrame, spec: BenchmarkSpec, output_dir: str, p
         labels = ', '.join(f"{name}={value}" for name, value in zip(group_keys, key_tuple))
         fig, ax = plt.subplots(figsize=(12, 8))
         subset = subset.sort_values('combination')
-        std_devs = (subset['std_dev_pct'] / 100.0) * subset['avg_perf']
+        std_pct_column = metric.std_dev_pct_column if metric.std_dev_pct_column in subset.columns else None
+        if std_pct_column:
+            std_pct_series = subset[std_pct_column].fillna(0.0)
+        else:
+            std_pct_series = pd.Series(0.0, index=subset.index)
+        std_devs = (std_pct_series / 100.0) * subset[metric.column]
         x_pos = range(len(subset))
         bars = ax.bar(
             x_pos,
-            subset['avg_perf'],
+            subset[metric.column],
             yerr=std_devs,
             color=[combination_color_map[comb] for comb in subset['combination']],
             alpha=0.7,
@@ -466,18 +512,21 @@ def generate_bar_plots(df: pd.DataFrame, spec: BenchmarkSpec, output_dir: str, p
             capsize=5,
             error_kw={'elinewidth': 1, 'ecolor': 'black'},
         )
-        for bar, perf, std in zip(bars, subset['avg_perf'], std_devs):
+        for bar, metric_value, std in zip(bars, subset[metric.column], std_devs):
             height = bar.get_height() + std
-            ax.text(bar.get_x() + bar.get_width() / 2.0, height, f'{perf:.2f}', ha='center', va='bottom', fontsize=8)
+            ax.text(bar.get_x() + bar.get_width() / 2.0, height, f'{metric_value:.2f}', ha='center', va='bottom', fontsize=8)
 
         ax.set_xlabel('Configuration', fontsize=12)
-        ax.set_ylabel('Performance (GFlops)', fontsize=12)
-        ax.set_title(f'Performance for {labels} ({title_suffix})', fontsize=14, fontweight='bold')
+        ax.set_ylabel(metric.label, fontsize=12)
+        ax.set_title(f'{metric.title_label} for {labels} ({title_suffix})', fontsize=14, fontweight='bold')
         ax.set_xticks(list(x_pos))
         ax.set_xticklabels(subset['combination'], rotation=45, ha='right', fontsize=8)
         ax.grid(True, alpha=0.3, linestyle='--', axis='y')
         plt.tight_layout()
-        filename = os.path.join(output_dir, f"barplot_{'_'.join(f'{name}{value}' for name, value in zip(group_keys, key_tuple))}{ppn_suffix}.png")
+        filename = os.path.join(
+            output_dir,
+            f"{metric.filename_token}_barplot_{'_'.join(f'{name}{value}' for name, value in zip(group_keys, key_tuple))}{ppn_suffix}.png",
+        )
         plt.savefig(filename, dpi=150, bbox_inches='tight')
         plt.close(fig)
         print(f"Generated bar plot: {filename}", file=sys.stderr)
@@ -486,7 +535,7 @@ def generate_bar_plots(df: pd.DataFrame, spec: BenchmarkSpec, output_dir: str, p
 def write_stdout_csv(results: List[Dict[str, object]]) -> None:
     ordered_columns = [
         'prefix', 'imm', 'ppn', 'n', 'ts', 'ntasks', 'tgenabled', 'lower', 'upper', 'affflex',
-        'avg_time', 'avg_perf', 'std_dev_pct', 'num_reps',
+        'avg_time', 'avg_perf', 'std_dev_pct', 'std_dev_time_pct', 'num_reps',
     ]
     fieldnames = [column for column in ordered_columns if any(column in row for row in results)]
     writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames)
@@ -522,6 +571,7 @@ def main() -> None:
     )
     parser.add_argument('--benchmark', required=True, choices=sorted(BENCHMARK_SPECS.keys()), help='Benchmark name (cholesky or hpccg).')
     parser.add_argument('--plot', action='store_true', help='Generate plots (and CSV file) instead of streaming CSV to stdout.')
+    parser.add_argument('--plot-on', choices=('time', 'perf'), default='time', help='Select y-axis metric for plots (time or perf). Defaults to time.')
     parser.add_argument('--ignore-immtrue', action='store_true', help='Exclude imm=true configurations from plots.')
     parser.add_argument('--machine', type=str, help='Machine name to include in output directory and plot titles.')
     parser.add_argument('--title-prefix', type=str, help='Prefix to add to plot titles.')
@@ -532,6 +582,14 @@ def main() -> None:
     args = parser.parse_args()
 
     spec = BENCHMARK_SPECS[args.benchmark]
+    plot_time = args.plot_on == 'time'
+    metric = PlotMetric(
+        column='avg_time' if plot_time else 'avg_perf',
+        label='Time (s)' if plot_time else 'Performance (GFlops)',
+        title_label='Time' if plot_time else 'Performance',
+        filename_token='time' if plot_time else 'performance',
+        std_dev_pct_column='std_dev_time_pct' if plot_time else 'std_dev_pct',
+    )
 
     prefixes: List[str] = []
     prefixes.extend(args.prefixes or [])
@@ -571,7 +629,7 @@ def main() -> None:
             print(f"Skipping directory: {dirpath}", file=sys.stderr)
             continue
 
-        avg_time, avg_perf, std_dev_pct, num_reps = parse_directory(dirpath, spec.parse_outfile)
+        avg_time, avg_perf, std_dev_pct, std_dev_time_pct, num_reps = parse_directory(dirpath, spec.parse_outfile)
         if avg_time is None or avg_perf is None:
             print(f"Skipping directory (no valid data): {dirpath}", file=sys.stderr)
             continue
@@ -582,6 +640,7 @@ def main() -> None:
             'avg_time': avg_time,
             'avg_perf': avg_perf,
             'std_dev_pct': std_dev_pct if std_dev_pct is not None else 0.0,
+            'std_dev_time_pct': std_dev_time_pct if std_dev_time_pct is not None else 0.0,
             'num_reps': num_reps,
         }
         results.append(result)
@@ -655,11 +714,43 @@ def main() -> None:
             ppn_title_prefix = f"PPN={ppn_value}"
             if args.title_prefix:
                 ppn_title_prefix = f"{args.title_prefix} {ppn_title_prefix}"
-            generate_line_plots(ppn_df, spec, output_dir, prefix_name, args.machine.strip() if args.machine else None, ppn_title_prefix)
-            generate_bar_plots(ppn_df, spec, output_dir, prefix_name, args.machine.strip() if args.machine else None, ppn_title_prefix)
+            generate_line_plots(
+                ppn_df,
+                spec,
+                metric,
+                output_dir,
+                prefix_name,
+                args.machine.strip() if args.machine else None,
+                ppn_title_prefix,
+            )
+            generate_bar_plots(
+                ppn_df,
+                spec,
+                metric,
+                output_dir,
+                prefix_name,
+                args.machine.strip() if args.machine else None,
+                ppn_title_prefix,
+            )
     else:
-        generate_line_plots(df_for_plots, spec, output_dir, prefix_name, args.machine.strip() if args.machine else None, args.title_prefix)
-        generate_bar_plots(df_for_plots, spec, output_dir, prefix_name, args.machine.strip() if args.machine else None, args.title_prefix)
+        generate_line_plots(
+            df_for_plots,
+            spec,
+            metric,
+            output_dir,
+            prefix_name,
+            args.machine.strip() if args.machine else None,
+            args.title_prefix,
+        )
+        generate_bar_plots(
+            df_for_plots,
+            spec,
+            metric,
+            output_dir,
+            prefix_name,
+            args.machine.strip() if args.machine else None,
+            args.title_prefix,
+        )
 
     print(f"\nSuccessfully processed {len(results)} experiments", file=sys.stderr)
     print(f"Results saved in: {output_dir}", file=sys.stderr)
