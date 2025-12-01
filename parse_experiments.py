@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified experiment parsing tool for cholesky and hpccg benchmarks."""
+"""Unified experiment parsing tool for cholesky, hpccg, and matmul benchmarks."""
 
 from __future__ import annotations
 
@@ -41,6 +41,12 @@ class BenchmarkSpec:
                 return key
         return None
 
+    def pick_line_x_key(self, available_columns: Iterable[str]) -> Optional[str]:
+        for key in self.line_x_keys:
+            if key in available_columns:
+                return key
+        return None
+
 
 @dataclass(frozen=True)
 class PlotMetric:
@@ -51,12 +57,6 @@ class PlotMetric:
     title_label: str
     filename_token: str
     std_dev_pct_column: str
-
-    def pick_line_x_key(self, available_columns: Iterable[str]) -> Optional[str]:
-        for key in self.line_x_keys:
-            if key in available_columns:
-                return key
-        return None
 
 
 def parse_out_file_cholesky(filepath: str) -> Tuple[Optional[float], Optional[float]]:
@@ -87,6 +87,23 @@ def parse_out_file_hpccg(filepath: str) -> Tuple[Optional[float], Optional[float
             perf_match = re.search(r':\s*([\d.]+)', total_lines[2])
             if time_match and perf_match:
                 return float(time_match.group(1)), float(perf_match.group(1))
+    except Exception as exc:  # pragma: no cover - logging only
+        print(f"Warning: Error parsing {filepath}: {exc}", file=sys.stderr)
+    return (None, None)
+
+
+def parse_out_file_matmul(filepath: str) -> Tuple[Optional[float], Optional[float]]:
+    """Extract time (and optional perf) from matmul outputs."""
+
+    pattern = re.compile(r'Printing result\s+([\d.eE+-]+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)')
+    try:
+        with open(filepath, 'r', encoding='utf-8') as handle:
+            for line in handle:
+                match = pattern.search(line)
+                if match:
+                    time_value = float(match.group(1))
+                    # Matmul output currently reports only time along with sizes/ts.
+                    return time_value, None
     except Exception as exc:  # pragma: no cover - logging only
         print(f"Warning: Error parsing {filepath}: {exc}", file=sys.stderr)
     return (None, None)
@@ -163,41 +180,72 @@ def parse_directory_name_hpccg(dirname: str) -> Optional[Dict[str, str]]:
     return None
 
 
+def parse_directory_name_matmul(dirname: str) -> Optional[Dict[str, str]]:
+    """Parse parameter encoding for matmul directories."""
+
+    dirname = dirname.rstrip('/')
+    pattern = (
+        r'^(.+?)_imm(true|false)_ppn(\d+)_nsize(\d+)_ts(\d+)'
+        r'_tgenabled([01])_lower(\w+)_upper(\w+)_affflex([01])$'
+    )
+    match = re.match(pattern, dirname)
+    if match:
+        return {
+            'prefix': match.group(1),
+            'imm': match.group(2),
+            'ppn': match.group(3),
+            'nsize': match.group(4),
+            'ts': match.group(5),
+            'tgenabled': match.group(6),
+            'lower': match.group(7),
+            'upper': match.group(8),
+            'affflex': match.group(9),
+        }
+
+    print(f"Warning: Could not parse directory name: {dirname}", file=sys.stderr)
+    return None
+
+
 def parse_directory(dirpath: str, parse_outfile: Callable[[str], Tuple[Optional[float], Optional[float]]]) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float], int]:
     """Collect averages for every .out* file in a directory."""
 
     out_files = glob.glob(os.path.join(dirpath, '*.out*'))
     if not out_files:
         print(f"Warning: No .out files found in {dirpath}", file=sys.stderr)
-        return (None, None, None, 0)
+        return (None, None, None, None, 0)
 
     times: List[float] = []
     perfs: List[float] = []
     for out_file in out_files:
         time, perf = parse_outfile(out_file)
-        if time is not None and perf is not None:
+        if time is not None:
             times.append(time)
+        if perf is not None:
             perfs.append(perf)
 
-    if not times or not perfs:
+    if not times and not perfs:
         print(f"Warning: No valid data found in {dirpath}", file=sys.stderr)
-        return (None, None, None, 0)
+        return (None, None, None, None, 0)
 
-    avg_time = sum(times) / len(times)
-    avg_perf = sum(perfs) / len(perfs)
-    num_reps = len(times)
+    avg_time = sum(times) / len(times) if times else None
+    avg_perf = sum(perfs) / len(perfs) if perfs else None
+    num_reps = len(times) if times else len(perfs)
 
-    if len(perfs) > 1:
+    if len(perfs) > 1 and avg_perf is not None:
         perf_variance = sum((perf - avg_perf) ** 2 for perf in perfs) / (len(perfs) - 1)
-        std_dev_perf_pct = ((perf_variance ** 0.5) / avg_perf) * 100 if avg_perf else 0.0
-    else:
+        std_dev_perf_pct = ((perf_variance ** 0.5) / avg_perf) * 100 if avg_perf != 0 else 0.0
+    elif perfs:
         std_dev_perf_pct = 0.0
-
-    if len(times) > 1:
-        time_variance = sum((value - avg_time) ** 2 for value in times) / (len(times) - 1)
-        std_dev_time_pct = ((time_variance ** 0.5) / avg_time) * 100 if avg_time else 0.0
     else:
+        std_dev_perf_pct = None
+
+    if len(times) > 1 and avg_time is not None:
+        time_variance = sum((value - avg_time) ** 2 for value in times) / (len(times) - 1)
+        std_dev_time_pct = ((time_variance ** 0.5) / avg_time) * 100 if avg_time != 0 else 0.0
+    elif times:
         std_dev_time_pct = 0.0
+    else:
+        std_dev_time_pct = None
 
     return (avg_time, avg_perf, std_dev_perf_pct, std_dev_time_pct, num_reps)
 
@@ -213,9 +261,10 @@ def parse_directory_all_data(dirpath: str, parse_outfile: Callable[[str], Tuple[
     all_data: List[Tuple[str, float, float]] = []
     for out_file in out_files:
         time, perf = parse_outfile(out_file)
-        if time is not None and perf is not None:
-            filename = os.path.basename(out_file)
-            all_data.append((filename, time, perf))
+        if time is None and perf is None:
+            continue
+        filename = os.path.basename(out_file)
+        all_data.append((filename, time if time is not None else float('nan'), perf if perf is not None else float('nan')))
 
     if not all_data:
         print(f"Warning: No valid data found in {dirpath}", file=sys.stderr)
@@ -236,6 +285,10 @@ def combination_label_cholesky(row: pd.Series) -> str:
 
 
 def combination_label_hpccg(row: pd.Series) -> str:
+    return f"{row['imm']}+{row['ppn']}ppn+{row['lower']}+{row['upper']}+{row['tgenabled']}tg"
+
+
+def combination_label_matmul(row: pd.Series) -> str:
     return f"{row['imm']}+{row['ppn']}ppn+{row['lower']}+{row['upper']}+{row['tgenabled']}tg"
 
 
@@ -262,6 +315,18 @@ BENCHMARK_SPECS: Dict[str, BenchmarkSpec] = {
         line_x_keys=('ntasks',),
         bar_group_keys=('ntasks',),
         combination_label=combination_label_hpccg,
+    ),
+    'matmul': BenchmarkSpec(
+        name='matmul',
+        parse_dirname=parse_directory_name_matmul,
+        parse_outfile=parse_out_file_matmul,
+        numeric_casts={'ppn': int, 'nsize': int, 'ts': int, 'tgenabled': int, 'affflex': int},
+        size_keys=('nsize', 'n'),
+        line_mode='per_size',
+        line_x_keys=('ts',),
+        bar_group_keys=('nsize', 'ts'),
+        combination_label=combination_label_matmul,
+        ts_filter_key='ts',
     ),
 }
 
@@ -429,7 +494,7 @@ def generate_line_plots(
             else:
                 ax.plot(
                     series[x_key],
-                    series['avg_perf'],
+                    series[metric.column],
                     marker=marker,
                     color=color,
                     markersize=8,
@@ -534,7 +599,7 @@ def generate_bar_plots(
 
 def write_stdout_csv(results: List[Dict[str, object]]) -> None:
     ordered_columns = [
-        'prefix', 'imm', 'ppn', 'n', 'ts', 'ntasks', 'tgenabled', 'lower', 'upper', 'affflex',
+        'prefix', 'imm', 'ppn', 'n', 'nsize', 'ts', 'ntasks', 'tgenabled', 'lower', 'upper', 'affflex',
         'avg_time', 'avg_perf', 'std_dev_pct', 'std_dev_time_pct', 'num_reps',
     ]
     fieldnames = [column for column in ordered_columns if any(column in row for row in results)]
@@ -551,7 +616,7 @@ def write_all_data_csv(all_data_results: List[Dict[str, object]], output_file: s
         return
     
     ordered_columns = [
-        'prefix', 'imm', 'ppn', 'n', 'ts', 'ntasks', 'tgenabled', 'lower', 'upper', 'affflex',
+        'prefix', 'imm', 'ppn', 'n', 'nsize', 'ts', 'ntasks', 'tgenabled', 'lower', 'upper', 'affflex',
         'filename', 'time', 'perf',
     ]
     fieldnames = [column for column in ordered_columns if any(column in row for row in all_data_results)]
@@ -569,7 +634,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description='Parse benchmark experiment directories and generate CSV output or plots.'
     )
-    parser.add_argument('--benchmark', required=True, choices=sorted(BENCHMARK_SPECS.keys()), help='Benchmark name (cholesky or hpccg).')
+    parser.add_argument('--benchmark', required=True, choices=sorted(BENCHMARK_SPECS.keys()), help='Benchmark name (cholesky, hpccg, or matmul).')
     parser.add_argument('--plot', action='store_true', help='Generate plots (and CSV file) instead of streaming CSV to stdout.')
     parser.add_argument('--plot-on', choices=('time', 'perf'), default='time', help='Select y-axis metric for plots (time or perf). Defaults to time.')
     parser.add_argument('--ignore-immtrue', action='store_true', help='Exclude imm=true configurations from plots.')
@@ -630,7 +695,7 @@ def main() -> None:
             continue
 
         avg_time, avg_perf, std_dev_pct, std_dev_time_pct, num_reps = parse_directory(dirpath, spec.parse_outfile)
-        if avg_time is None or avg_perf is None:
+        if avg_time is None and avg_perf is None:
             print(f"Skipping directory (no valid data): {dirpath}", file=sys.stderr)
             continue
 
@@ -639,8 +704,8 @@ def main() -> None:
             **params,
             'avg_time': avg_time,
             'avg_perf': avg_perf,
-            'std_dev_pct': std_dev_pct if std_dev_pct is not None else 0.0,
-            'std_dev_time_pct': std_dev_time_pct if std_dev_time_pct is not None else 0.0,
+            'std_dev_pct': std_dev_pct,
+            'std_dev_time_pct': std_dev_time_pct,
             'num_reps': num_reps,
         }
         results.append(result)
