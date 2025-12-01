@@ -95,15 +95,15 @@ def parse_out_file_hpccg(filepath: str) -> Tuple[Optional[float], Optional[float
 def parse_out_file_matmul(filepath: str) -> Tuple[Optional[float], Optional[float]]:
     """Extract time (and optional perf) from matmul outputs."""
 
-    pattern = re.compile(r'Printing result\s+([\d.eE+-]+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)')
+    pattern = re.compile(r'Printing result\s+([\d.eE+-]+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+([\d.eE+-]+)')
     try:
         with open(filepath, 'r', encoding='utf-8') as handle:
             for line in handle:
                 match = pattern.search(line)
                 if match:
                     time_value = float(match.group(1))
-                    # Matmul output currently reports only time along with sizes/ts.
-                    return time_value, None
+                    perf_value = float(match.group(6))
+                    return time_value, perf_value
     except Exception as exc:  # pragma: no cover - logging only
         print(f"Warning: Error parsing {filepath}: {exc}", file=sys.stderr)
     return (None, None)
@@ -672,10 +672,13 @@ def main() -> None:
     prefix_name = ','.join(unique_prefixes)
 
     directories: List[str] = []
+    directory_prefix_map: Dict[str, str] = {}
     for prefix in unique_prefixes:
         out_prefix = os.path.join('out', prefix)
         dirs = find_directories(out_prefix)
-        directories.extend(dirs)
+        for dir_path in dirs:
+            directories.append(dir_path)
+            directory_prefix_map.setdefault(dir_path, prefix)
 
     directories = sorted(set(directories))
     print(f"Found directories: {directories}", file=sys.stderr)
@@ -699,7 +702,7 @@ def main() -> None:
             print(f"Skipping directory (no valid data): {dirpath}", file=sys.stderr)
             continue
 
-        params['prefix'] = prefix_name
+        params['prefix'] = directory_prefix_map.get(dirpath, prefix_name)
         result = {
             **params,
             'avg_time': avg_time,
@@ -713,8 +716,10 @@ def main() -> None:
         # Collect all individual data points
         all_data = parse_directory_all_data(dirpath, spec.parse_outfile)
         for filename, time, perf in all_data:
+            per_dir_params = dict(params)
+            per_dir_params['prefix'] = directory_prefix_map.get(dirpath, prefix_name)
             all_data_result = {
-                **params,
+                **per_dir_params,
                 'filename': filename,
                 'time': time,
                 'perf': perf,
